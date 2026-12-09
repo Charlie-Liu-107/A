@@ -1,0 +1,155 @@
+// ==========================================
+// EKF 状态定义 (9维)
+// 0-2 : 世界系速度 Vx, Vy, Vz (m/s)
+// 3-5 : 世界系位置 Px, Py, Pz (m, Z 向上为正)
+// 6-8 : 机体系加速度计零偏 (m/s²)
+// 姿态由外部提供，各输入使用同一坐标系约定和时刻。
+// ==========================================
+#include <math.h>
+
+float X[9] = {0.0f};          // 状态向量
+float P[9][9] = {0.0f};       // 状态误差协方差
+
+// 过程噪声参数，预测时按 dt 缩放后加到协方差对角线
+float Q_vel = 0.1f;
+float Q_pos = 0.01f;
+float Q_bias = 1e-6f;
+
+// 观测噪声方差
+float R_flow = 0.2f;          // 光流两个速度分量的方差 (m/s)^2，按相互独立处理
+float R_baro = 0.5f;          // 气压计高度的方差 (m)^2
+
+// 最近一次预测的机体到世界旋转矩阵，供光流更新使用
+static float R_bw[3][3] = {
+    {1.0f, 0.0f, 0.0f},
+    {0.0f, 1.0f, 0.0f},
+    {0.0f, 0.0f, 1.0f}
+};
+
+// 初始化函数 (在主程序开始时调用一次)
+void EKF9_Init(void) {
+    for (int i = 0; i < 9; i++) {
+        X[i] = 0.0f;
+        for (int j = 0; j < 9; j++) P[i][j] = 0.0f;
+    }
+    P[0][0] = P[1][1] = P[2][2] = 0.5f;   // 速度初始方差 (m/s)^2
+    P[3][3] = P[4][4] = P[5][5] = 1.0f;   // 位置初始方差 (m)^2
+    P[6][6] = P[7][7] = P[8][8] = 0.01f;  // 零偏初始方差 (m/s²)^2
+
+    for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < 3; j++) {
+            R_bw[i][j] = (i == j) ? 1.0f : 0.0f;
+        }
+    }
+}
+
+// ==========================================
+// EKF9_Predict
+// dt 为时间步长 (s)，roll, pitch, yaw 为弧度，旋转顺序为 Rz * Ry * Rx。
+// accel_body[3] 为已扣除重力分量的机体系加速度 (m/s²)，剩余零偏由滤波器估计。
+// 先用本拍姿态做预测，再用同一时刻的光流速度和气压高度做更新。
+// ==========================================
+void EKF9_Predict(float dt, float roll, float pitch, float yaw, float accel_body[3]) {
+    if (dt <= 0.0f || accel_body == 0 || Q_vel < 0.0f || Q_pos < 0.0f || Q_bias < 0.0f) return;
+
+    // 1. 由欧拉角更新机体到世界的旋转矩阵。
+    float cr = cosf(roll),  sr = sinf(roll);
+    float cp = cosf(pitch), sp = sinf(pitch);
+    float cy = cosf(yaw),   sy = sinf(yaw);
+
+    R_bw[0][0] = cp*cy; R_bw[0][1] = sr*sp*cy - cr*sy; R_bw[0][2] = cr*sp*cy + sr*sy;
+    R_bw[1][0] = cp*sy; R_bw[1][1] = sr*sp*sy + cr*cy; R_bw[1][2] = cr*sp*sy - sr*cy;
+    R_bw[2][0] = -sp;   R_bw[2][1] = sr*cp;           R_bw[2][2] = cr*cp;
+
+    // 2. 在机体系扣除零偏，再旋转到世界系。以本步内加速度恒定积分。
+    float a_body[3] = {accel_body[0] - X[6], accel_body[1] - X[7], accel_body[2] - X[8]};
+    float half_dt2 = 0.5f * dt * dt;
+    for (int i = 0; i < 3; i++) {
+        float a = R_bw[i][0]*a_body[0] + R_bw[i][1]*a_body[1] + R_bw[i][2]*a_body[2];
+        X[i + 3] += X[i]*dt + a*half_dt2;
+        X[i]     += a*dt;
+    }
+
+    // 3. 按 P = F * P * F^T + Q 预测协方差。F 的块结构为
+    // [ I    0    -dt*R_bw       ]
+    // [ dt*I I    -half_dt2*R_bw ]
+    // [ 0    0     I            ]
+    float FP[9][9];
+    for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < 9; j++) {
+            float b = R_bw[i][0]*P[6][j] + R_bw[i][1]*P[7][j] + R_bw[i][2]*P[8][j];
+            FP[i][j]     = P[i][j] - dt*b;
+            FP[i + 3][j] = P[i + 3][j] + dt*P[i][j] - half_dt2*b;
+            FP[i + 6][j] = P[i + 6][j];
+        }
+    }
+    for (int i = 0; i < 9; i++) {
+        for (int j = 0; j < 3; j++) {
+            float b = R_bw[j][0]*FP[i][6] + R_bw[j][1]*FP[i][7] + R_bw[j][2]*FP[i][8];
+            P[i][j]     = FP[i][j] - dt*b;
+            P[i][j + 3] = FP[i][j + 3] + dt*FP[i][j] - half_dt2*b;
+            P[i][j + 6] = FP[i][j + 6];
+        }
+    }
+    for (int i = 0; i < 3; i++) {
+        P[i][i]         += Q_vel*dt;
+        P[i + 3][i + 3] += Q_pos*dt;
+        P[i + 6][i + 6] += Q_bias*dt;
+    }
+    for (int i = 0; i < 9; i++) {
+        for (int j = i + 1; j < 9; j++) {
+            P[i][j] = P[j][i] = 0.5f*P[i][j] + 0.5f*P[j][i];
+        }
+    }
+}
+
+// ==========================================
+// 单个量测更新，H[3] 对应从 start 开始的三个连续状态。
+// 计算 PHt 和新息方差 S，再用 P - PHt * PHt^T / S 更新 P。
+// ==========================================
+static void EKF_Update(float z, int start, const float H[3], float r) {
+    if (r <= 0.0f) return;
+
+    float PHt[9];
+    for (int i = 0; i < 9; i++) {
+        PHt[i] = P[i][start]*H[0] + P[i][start + 1]*H[1] + P[i][start + 2]*H[2];
+    }
+
+    float S = r + H[0]*PHt[start] + H[1]*PHt[start + 1] + H[2]*PHt[start + 2];
+    if (!(S > 0.0f)) return;
+
+    float hx = H[0]*X[start] + H[1]*X[start + 1] + H[2]*X[start + 2];
+    float y = z - hx;
+    for (int i = 0; i < 9; i++) {
+        float K = PHt[i] / S;
+        X[i] += K*y;
+        for (int j = i; j < 9; j++) {
+            P[i][j] = P[j][i] = P[i][j] - K*PHt[j];
+        }
+    }
+}
+
+// ==========================================
+// EKF9_Update_OpticalFlow
+// flow_vx, flow_vy 为换算好的机体 X、Y 方向速度 (m/s)。
+// 使用最近一拍姿态，由 R_bw^T * v_world 预测机体系速度。
+// height 保留在原接口内，高度换算由调用方在生成速度时完成。
+// ==========================================
+void EKF9_Update_OpticalFlow(float flow_vx, float flow_vy, float height) {
+    (void)height;
+    float Hx[3] = {R_bw[0][0], R_bw[1][0], R_bw[2][0]};
+    float Hy[3] = {R_bw[0][1], R_bw[1][1], R_bw[2][1]};
+
+    // 两轴量测独立，按次序更新，第二轴使用更新后的 X 和 P。
+    EKF_Update(flow_vx, 0, Hx, R_flow);
+    EKF_Update(flow_vy, 0, Hy, R_flow);
+}
+
+// ==========================================
+// EKF9_Update_Baro
+// baro_alt 为与世界系 Pz 使用同一零点的气压高度 (m)，向上为正。
+// ==========================================
+void EKF9_Update_Baro(float baro_alt) {
+    const float H[3] = {0.0f, 0.0f, 1.0f};
+    EKF_Update(baro_alt, 3, H, R_baro);
+}

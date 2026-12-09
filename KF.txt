@@ -1,0 +1,84 @@
+//卡尔曼参数
+/*-------------------------------------------------------------------------------------------------------------*/
+/*
+Q_angle 是角度过程噪声强度，Q_gyro 是陀螺仪零偏随机游走的噪声强度。
+两者按连续时间噪声参数填写，函数根据 dt 换算到本次采样。
+Q 增大时，滤波通常会更快跟随量测变化。Q 过小则容易对预测过于自信。
+
+R_angle 是加速度计倾角量测的噪声方差。可以固定载体，记录一段换算后的倾角，
+用 N 个样本相对均值的平方偏差之和除以 N-1 估计 R_angle。
+R_angle 越大，滤波越依赖陀螺仪预测。运动中的线加速度也会影响倾角量测。
+
+PP_X 是角度与陀螺仪零偏的误差协方差。P[0][0] 越大，初始角度越不确定，
+滤波通常越快用量测修正初始角。初始角可用第一帧可靠的倾角设置。
+
+Accel 输入加速度计换算后的 X 轴倾角，Gyro 输入同轴角速度。
+例如 Accel 用度时，Gyro 用度每秒，R_angle 用度²。输入倾角和估计角需在同一连续角度区间。
+传感器输入和参数由调用方保证为有限值。
+*/
+
+float Q_angle = 0.001f;
+float Q_gyro  = 0.003f;
+float R_angle = 0.5f;
+
+#ifndef dt
+extern float dt;                 // 采样周期（s），由调用方提供
+#endif
+extern float Angle_X_Final;     // X 轴角度估计，由调用方定义，可先设置初值
+
+float Q_bias_X = 0.0f;           // X 轴陀螺仪零偏估计，单位与 Gyro 一致
+float PP_X[2][2] = { { 1.0f, 0.0f },{ 0.0f, 1.0f } };
+
+/*-------------------------------------------------------------------------------------------------------------*/
+void Kalman_Filter_X(float Accel,float Gyro) //X 轴卡尔曼滤波
+{
+    float Ts = dt;
+    if (Ts <= 0.0f || Q_angle < 0.0f || Q_gyro < 0.0f)
+    {
+        return;
+    }
+
+    // 先验状态估计。角度由去零偏的角速度积分，零偏先沿用上一拍估计。
+    float bias = Q_bias_X;
+    float angle = Angle_X_Final + (Gyro - bias) * Ts;
+
+    // 先验协方差 P = F·P·Fᵀ + Qd。状态为 [角度, 零偏]，F 为 [[1, -Ts], [0, 1]]。
+    // 零偏噪声在周期内也会累积到角度，贡献 Q_gyro·Ts³/3 和负的交叉协方差。
+    float q_bias = Q_gyro * Ts;
+    float p11 = PP_X[1][1];
+    float p01 = 0.5f * PP_X[0][1] + 0.5f * PP_X[1][0];
+    float p00 = PP_X[0][0] + Ts * (Q_angle - 2.0f * p01)
+              + Ts * Ts * (p11 + q_bias / 3.0f);
+    p01 -= Ts * (p11 + 0.5f * q_bias);
+    p11 += q_bias;
+
+    // 量测直接对应角度，H = [1, 0]。量测方差和残差方差为正时才校正。
+    float E = p00 + R_angle;      // 量测残差的方差
+    if (R_angle > 0.0f && E > 0.0f)
+    {
+        float Angle_err_X = Accel - angle;
+        float K_0 = p00 / E;     // 修正角度的增益
+        float K_1 = p01 / E;     // 修正零偏的增益
+        angle += K_0 * Angle_err_X;
+        bias  += K_1 * Angle_err_X;
+
+        // 后验协方差。R_angle / E 等于 1 - K_0，直接计算可减少大增益时的相减误差。
+        float keep = R_angle / E;
+        p11 -= K_1 * p01;
+        p00 *= keep;
+        p01 *= keep;
+    }
+
+    // 保存本周期结果，出现负方差时维持上一拍状态。
+    if (p00 < 0.0f || p11 < 0.0f)
+    {
+        return;
+    }
+    Angle_X_Final = angle;
+    Q_bias_X     = bias;
+    PP_X[0][0] = p00;
+    PP_X[0][1] = p01;
+    PP_X[1][0] = p01;
+    PP_X[1][1] = p11;
+    // 如需去零偏的 X 轴角速度，可用 Gyro - Q_bias_X。
+}

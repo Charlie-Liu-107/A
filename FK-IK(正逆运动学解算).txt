@@ -1,0 +1,329 @@
+/************************************************************************************************************************/
+//         author: SHU-CR
+//         date: 2026-12-7
+/************************************************************************************************************************/
+
+//=============================================================================
+// 机器人运动学算法库 (FK 与 IK 联合版) 说明与使用指南
+//-----------------------------------------------------------------------------
+/*
+【计算原理】
+FK (正向运动学) 根据标准 DH 参数计算末端位姿。
+IK (逆运动学) 用阻尼最小二乘法 (DLS) 求旋转关节串联臂的位置逆解。
+每次 IK 迭代只调用一次 FK_All，同时取得末端位姿和关节坐标系。
+
+【参数说明】
+joint_q 填写 DH 角 theta（rad）。d 和 a 用米，alpha 用弧度。
+末端输出和 IK 目标 XYZ 都在基座坐标系下，位置单位为米。
+
+【使用方式】
+1. 配置 dh_table 和 joint_num，将编码器读数换算为 DH 角后写入 joint_q。
+2. 调用 FK_Update() 可刷新 end_x, end_y, end_z 和 end_R。
+3. 求逆解时填写目标 XYZ 和迭代参数，再调用 IK_Update()。
+4. ik_status 为 1 时，joint_q 和末端位姿同步更新。
+   状态为 0 表示未收敛，为 -1 表示参数错误或线性求解失败，保留原输出。
+   ik_max_iter 为 0 时只检查初值。
+*/
+//=============================================================================
+// 标准 DH 参数的几何意义
+//-----------------------------------------------------------------------------
+/*
+z_(i-1) 沿第 i 个关节轴，x_i 沿相邻两根 Z 轴的公垂线。
+
+θ_i  绕旧 Z 轴把旧 X 转到新 X，像转动合页的角度。
+d_i  沿旧 Z 轴从旧原点移到公垂线，像沿关节轴垫了一层厚度。
+a_i  沿新 X 轴量两根 Z 轴的间距，像两关节轴之间的有效杆长。
+α_i  绕新 X 轴把旧 Z 转到新 Z，像下一个关节的安装方向扭了多少。
+
+FK 中，旋转关节更新 θ_i，移动关节保持 θ_i 固定，填写 d = d0 + 位移。
+IK 的雅可比按旋转关节计算。
+
+T_i     = Rz(θ_i) * Tz(d_i) * Tx(a_i) * Rx(α_i)
+T_total = T_1 * T_2 * ... * T_n
+*/
+//=============================================================================
+
+
+#include <math.h>
+
+//=============================================================================
+// 【公共数据结构区】
+//=============================================================================
+typedef struct { float m[4][4]; } Mat4;
+typedef struct { float d; float a; float alpha; } DH_Param;
+
+//=============================================================================
+// 【输入/输出区】：外部需要写入或读取的全局变量
+//=============================================================================
+// --------- 通用配置 ---------
+int joint_num = 3;               // 【输入】机械臂关节数量 (不得超过 6)
+DH_Param dh_table[6] = {         // 【输入】DH 参数表 (此处以平面 3R 为例)
+    {0.0f, 0.5f, 0.0f},
+    {0.0f, 0.4f, 0.0f},
+    {0.0f, 0.3f, 0.0f},
+    {0.0f, 0.0f, 0.0f},
+    {0.0f, 0.0f, 0.0f},
+    {0.0f, 0.0f, 0.0f}
+};
+float joint_q[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}; // 【输入/输出】关节角 (rad)
+
+// --------- FK 相关输出 ---------
+float end_x = 0.0f;              // 【输出】FK：末端 X 坐标 (m)
+float end_y = 0.0f;              // 【输出】FK：末端 Y 坐标 (m)
+float end_z = 0.0f;              // 【输出】FK：末端 Z 坐标 (m)
+float end_R[3][3] = {0};         // 【输出】FK：末端 3x3 旋转矩阵
+
+// --------- IK 相关输入与输出 ---------
+float target_x = 1.0f;           // 【输入】IK：目标 X 坐标 (m)
+float target_y = 0.5f;           // 【输入】IK：目标 Y 坐标 (m)
+float target_z = 0.0f;           // 【输入】IK：目标 Z 坐标 (m)
+float ik_tol = 0.001f;           // 【输入】IK：位置收敛容差 (m)，1mm
+float ik_lambda = 0.1f;          // 【输入】IK：正的阻尼系数
+float ik_max_step = 0.35f;       // 【输入】IK：单次迭代角度增量上限 (rad)
+int   ik_max_iter = 50;          // 【输入】IK：最多执行多少次关节角修正
+int   ik_status = 0;             // 【输出】IK：1 收敛，0 未收敛，-1 参数错误或线性求解失败
+
+//=============================================================================
+// 内部静态基础数学函数
+//=============================================================================
+static Mat4 Mat4_Identity(void) 
+{
+    Mat4 r = {0};
+    r.m[0][0] = 1.0f; r.m[1][1] = 1.0f; r.m[2][2] = 1.0f; r.m[3][3] = 1.0f;
+    return r;
+}
+
+// 齐次变换末行固定为 [0, 0, 0, 1]，只计算旋转和平移。
+static Mat4 Mat4_Multiply(const Mat4* a, const Mat4* b)
+{
+    Mat4 r = {0};
+    for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < 4; j++) {
+            float sum = 0.0f;
+            for (int k = 0; k < 3; k++) {
+                sum += a->m[i][k] * b->m[k][j];
+            }
+            r.m[i][j] = sum;
+        }
+        r.m[i][3] += a->m[i][3];  // 加上上一段累积后的平移
+    }
+    r.m[3][3] = 1.0f;
+    return r;
+}
+
+static Mat4 DH_Transform(float theta, float d, float a, float alpha) 
+{
+    float ct = cosf(theta), st = sinf(theta);
+    float ca = cosf(alpha), sa = sinf(alpha);
+    Mat4 T = { {
+        {ct, -st * ca,  st * sa, a * ct},
+        {st,  ct * ca, -ct * sa, a * st},
+        {0.0f,     sa,       ca,      d},
+        {0.0f,    0.0f,    0.0f,   1.0f}
+    } };
+    return T;
+}
+
+//=============================================================================
+// 1. 正向运动学 (FK) 核心模块
+//=============================================================================
+
+//-----------------------------------------------------------------------------
+// 通用 FK 计算（供 IK 内部迭代复用）
+// 作用：计算各级坐标系相对基座的变换，并按关节顺序存入 T_all。
+// 输入：dh_table, q, n。
+// 输出：T_all 数组（长度须 >= n）。
+//-----------------------------------------------------------------------------
+void FK_All(const DH_Param* table, const float* q, int n, Mat4* T_all)
+{
+    if (table == 0 || q == 0 || T_all == 0) return;
+
+    Mat4 T_current = Mat4_Identity();
+    for (int i = 0; i < n; i++) 
+    {
+        Mat4 T_i = DH_Transform(q[i], table[i].d, table[i].a, table[i].alpha);
+        T_current = Mat4_Multiply(&T_current, &T_i);
+        T_all[i] = T_current; // 记录每个关节变换后的结果
+    }
+}
+
+//-----------------------------------------------------------------------------
+// 将末端齐次变换写入公共输出，FK 更新和 IK 收敛时共用。
+//-----------------------------------------------------------------------------
+static void FK_Save_End(const Mat4* T_end)
+{
+    end_x = T_end->m[0][3];
+    end_y = T_end->m[1][3];
+    end_z = T_end->m[2][3];
+
+    for (int i = 0; i < 3; i++)
+    {
+        for (int j = 0; j < 3; j++)
+        {
+            end_R[i][j] = T_end->m[i][j];
+        }
+    }
+}
+
+//-----------------------------------------------------------------------------
+// 外部调用接口：纯 FK 更新函数
+// 作用：读取全局 joint_q，计算末端位姿，并更新 end_x, end_y, end_z, end_R。
+//-----------------------------------------------------------------------------
+void FK_Update(void)
+{
+    if (joint_num <= 0 || joint_num > 6) return;
+
+    Mat4 T_all[6];
+    FK_All(dh_table, joint_q, joint_num, T_all);
+    FK_Save_End(&T_all[joint_num - 1]);
+}
+
+//=============================================================================
+// 2. 逆运动学 (IK) 核心模块
+//=============================================================================
+
+//-----------------------------------------------------------------------------
+// 3x3 对称正定方程组求解 (A * v = error)
+// 使用 Cholesky 分解 A = L * L^T，成功返回 1。
+//-----------------------------------------------------------------------------
+static int Mat3_Solve(float A[3][3], const float error[3], float v[3])
+{
+    float L[3][3] = {0};
+    for (int i = 0; i < 3; i++) 
+    {
+        for (int j = 0; j <= i; j++) 
+        {
+            float sum = A[i][j];
+            for (int k = 0; k < j; k++) sum -= L[i][k] * L[j][k];
+            if (i == j) 
+            {
+                if (!(sum > 0.0f)) return 0;
+                L[i][j] = sqrtf(sum);
+            } 
+            else 
+            {
+                L[i][j] = sum / L[j][j];
+            }
+        }
+    }
+
+    // 先顺代解 L * y = error，再回代解 L^T * v = y。
+    float y[3];
+    for (int i = 0; i < 3; i++) 
+    {
+        float sum = error[i];
+        for (int j = 0; j < i; j++) sum -= L[i][j] * y[j];
+        y[i] = sum / L[i][i];
+    }
+    for (int i = 2; i >= 0; i--) 
+    {
+        float sum = y[i];
+        for (int j = i + 1; j < 3; j++) sum -= L[j][i] * v[j];
+        v[i] = sum / L[i][i];
+    }
+    return 1;
+}
+
+//-----------------------------------------------------------------------------
+// 外部调用接口：IK 更新函数 (利用雅可比矩阵迭代)
+// 作用：从 joint_q 的初值出发，用阻尼最小二乘法逼近目标位置。
+// 输出：写入 ik_status。收敛时写回 joint_q 和末端位姿。
+//-----------------------------------------------------------------------------
+void IK_Update(void)
+{
+    if (joint_num <= 0 || joint_num > 6 || ik_max_iter < 0 ||
+        !(ik_tol > 0.0f) || !(ik_lambda > 0.0f) || !(ik_max_step > 0.0f)) 
+    {
+        ik_status = -1;
+        return;
+    }
+    ik_status = 0;
+
+    float q[6];
+    for (int i = 0; i < joint_num; i++) 
+    {
+        q[i] = joint_q[i];
+    }
+    Mat4 T_all[6];
+    const Mat4 T_base = Mat4_Identity();
+    const float tol_sq = ik_tol * ik_tol;
+    const float lambda_sq = ik_lambda * ik_lambda;
+
+    for (int iter = 0; ; iter++)
+    {
+        // 1. 调用 FK，得到末端及各关节后的累积变换。
+        FK_All(dh_table, q, joint_num, T_all);
+        const Mat4* T_end = &T_all[joint_num - 1];
+
+        // 2. 检查当前位置，包括初值和最后一次修正后的结果。
+        const float cur_x = T_end->m[0][3];
+        const float cur_y = T_end->m[1][3];
+        const float cur_z = T_end->m[2][3];
+        float error[3] = {target_x - cur_x, target_y - cur_y, target_z - cur_z};
+        float err_sq = error[0]*error[0] + error[1]*error[1] + error[2]*error[2];
+
+        if (err_sq <= tol_sq) 
+        {
+            for (int i = 0; i < joint_num; i++) joint_q[i] = q[i];
+            FK_Save_End(T_end);
+            ik_status = 1;
+            return;
+        }
+        if (iter == ik_max_iter) return;
+
+        // 3. 旋转关节的位置雅可比。取关节前一级坐标系的 Z 轴和原点。
+        float J[3][6];
+        for (int i = 0; i < joint_num; i++)
+        {
+            const Mat4* T_prev = (i == 0) ? &T_base : &T_all[i - 1];
+
+            float z_x = T_prev->m[0][2];
+            float z_y = T_prev->m[1][2];
+            float z_z = T_prev->m[2][2];
+
+            float r_x = cur_x - T_prev->m[0][3];
+            float r_y = cur_y - T_prev->m[1][3];
+            float r_z = cur_z - T_prev->m[2][3];
+
+            J[0][i] = z_y * r_z - z_z * r_y;
+            J[1][i] = z_z * r_x - z_x * r_z;
+            J[2][i] = z_x * r_y - z_y * r_x;
+        }
+
+        // 4. 构造 A = J * J^T + lambda^2 * I，利用矩阵对称性只算一侧。
+        float A[3][3];
+        for (int row = 0; row < 3; row++) 
+        {
+            for (int col = row; col < 3; col++) 
+            {
+                float sum = 0.0f;
+                for (int k = 0; k < joint_num; k++) sum += J[row][k] * J[col][k];
+                A[row][col] = A[col][row] = sum;
+            }
+            A[row][row] += lambda_sq;
+        }
+
+        float v[3];
+        if (!Mat3_Solve(A, error, v)) 
+        {
+            ik_status = -1;
+            return;
+        }
+
+        // 5. 计算关节角修正 dq = J^T * v，超出单步上限时等比例缩小。
+        float dq[6], max_dq = 0.0f;
+        for (int i = 0; i < joint_num; i++)
+        {
+            dq[i] = J[0][i]*v[0] + J[1][i]*v[1] + J[2][i]*v[2];
+            float abs_dq = fabsf(dq[i]);
+            if (abs_dq > max_dq) max_dq = abs_dq;
+        }
+        if (max_dq == 0.0f) return;
+
+        float scale = (max_dq > ik_max_step) ? ik_max_step / max_dq : 1.0f;
+        for (int i = 0; i < joint_num; i++) 
+        {
+            q[i] += dq[i] * scale;
+        }
+    }
+}

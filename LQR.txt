@@ -1,0 +1,387 @@
+/************************************************************************************************************************/
+//         author: SWUST-CR (LQR 控制算法库)
+//         date: 2026-5-09
+/************************************************************************************************************************/
+
+//=============================================================================
+// LQR (线性二次型调节器) 算法库说明与调参指南
+//-----------------------------------------------------------------------------
+/*
+【1. 基础模型与代价函数】
+  (连续) 系统模型：dx/dt = A * x + B * u
+  (连续) 代价函数：J = ∫ (x^T Q x + u^T R u) dt
+  (离散) 系统模型：x(k+1) = A * x(k) + B * u(k)
+  (离散) 代价函数：J = Σ (x^T Q x + u^T R u)
+  Q 惩罚状态偏差，R 惩罚控制能量。目标是找到 u 使 J 最小。
+
+【2. 理论推导：化无穷积分为代数方程】
+  问题：代价函数 J 是无穷时间的累加，计算机无法直接求解。
+  破局：引入动态规划（贝尔曼原理），定义“值函数” V(x)：
+        V(x) = “从当前状态 x 出发，未来采用最优控制的最小总代价”。
+  利用微积分基本定理，将积分转为微分形式的 HJB (Hamilton-Jacobi-Bellman) 方程：
+        - dV/dt = min_u [ x^T Q x + u^T R u + (∂V/∂x) * (A x + B u) ]
+
+【3. 二次型假设与极值求解】
+  由于系统是线性的，代价是二次的，最优值函数必然是二次型：V(x) = x^T P x。
+  将 V(x) 代入 HJB 方程，对 u 求偏导令其等于 0 求极值：
+        ∂/∂u [ ... ] = 2 R u + 2 B^T P x = 0
+  解得(连续)最优控制律：
+        u = - R^(-1) B^T P x   (即 u = -Kx, 其中 K = R^(-1) B^T P)
+
+【4. 黎卡提方程 (Riccati Equation)】
+  将求得的 u 代回 HJB 方程，并提取 x^T 和 x 作为公因式，得到 P 必须满足的连续时间代数方程 (CARE)：
+        A^T P + P A - P B R^(-1) B^T P + Q = 0
+
+  由于本单片机代码使用离散时间实现，对应的是离散代数黎卡提方程 (DARE)：
+        P = Q + A^T P A - A^T P B * (R + B^T P B)^(-1) * B^T P A
+  对应的离散(最优增益矩阵)：
+        K = (R + B^T P B)^(-1) * B^T P A
+  注意：代码中的 LQR_Init() 就是通过迭代法求解上述 DARE 方程得到 P 和 K。
+
+【5. 工程实操：权重矩阵设计 (Q 与 R)】
+  推荐使用 Bryson 规则进行量纲归一化，作为初始调参依据：
+        Q(ii) = 1 / (状态 x_i 的最大可接受值)^2
+        R(jj) = 1 / (输入 u_j 的最大可接受值)^2
+  先归一化，再按对状态偏差和控制量的要求调整 Q/R 的相对比例。
+
+【6. 使用方式】
+  1. 设置实际维数 n、m，数组容量由 MAX_STATE 和 MAX_INPUT 决定。
+  2. 填入系统矩阵 A, B 和权重矩阵 Q, R。
+  3. 完成模型和权重设置后调用 LQR_Init() 求解 K。
+  4. 每个控制周期填入状态偏差 x，调用 LQR_Control() 得到限幅后的控制偏差 u。
+*/
+/*
+【推导与核心公式】
+1. 系统模型：x(k+1) = A * x(k) + B * u(k)
+2. 代价函数：J = Σ (x^T * Q * x + u^T * R * u)
+3. 最优控制律：u = -K * x
+4. 黎卡提方程：P = Q + A^T*P*A - A^T*P*B*(R + B^T*P*B)^(-1) * B^T*P*A
+5. 增益矩阵：K = (R + B^T*P*B)^(-1) * B^T*P*A
+
+【权重矩阵设计 (Q 与 R)】
+Q 阵惩罚状态偏差 (n×n)，R 阵惩罚控制能量 (m×m)。
+工程调参推荐使用 Bryson 规则赋初值：
+Q(ii) = 1 / (x_i 的最大可接受值)^2
+R(jj) = 1 / (u_j 的最大可接受值)^2
+
+【使用方式】
+1. 设置实际维数 n、m，数组容量由 MAX_STATE 和 MAX_INPUT 决定。
+2. 填入系统矩阵 A, B 和权重矩阵 Q, R。
+3. 调用 LQR_Init() 解算黎卡提方程，自动得到最优增益矩阵 K。
+4. 每个控制周期将状态偏差写入 x，调用 LQR_Control()，从 u 读取限幅后的控制偏差。
+*/
+//=============================================================================
+
+#include <math.h>
+#include <float.h>
+
+// --------- 维数配置 ---------
+#define MAX_STATE  6    // 状态数组的容量，实际维数由 n 设置
+#define MAX_INPUT  3    // 控制输入数组的容量，实际维数由 m 设置
+
+//=============================================================================
+// 【输入/输出区】
+//=============================================================================
+// --------- 系统模型配置 ---------
+// 填好维数、模型、权重和限幅后，调用 LQR_Init()。
+int n = 0;               // 【输入】状态个数，取 1 到 MAX_STATE
+int m = 0;               // 【输入】独立控制量个数，取 1 到 MAX_INPUT
+
+//=============================================================================
+// 换系统时，怎样设置 A 和 B
+//-----------------------------------------------------------------------------
+/*
+1. 定好工作点、状态顺序、输入单位和控制周期 Ts（秒）。
+2. 有物理模型时，代入实测质量、尺寸、惯量等参数，求工作点附近的 Ac、Bc。
+   用 Ts 做零阶保持离散化。例如用 SciPy
+       Ad, Bd = cont2discrete((Ac, Bc, C, D), Ts, method="zoh")[:2]
+   C 可填 n 阶单位矩阵，D 填 n×m 零矩阵。
+3. 用数据建模时，每拍记录当前状态、实际输入和下一拍状态。
+   用 [x[k], u[k]] 拟合 x[k+1]。系数按下一拍状态排成行，前 n 列是 Ad，后 m 列是 Bd。
+4. 把 Ad、Bd 填入 A、B。模型参数、输入单位或 Ts 变了，就重算矩阵并重新初始化。
+*/
+//=============================================================================
+
+float A[MAX_STATE][MAX_STATE] = {0}; // 【输入】离散状态转移矩阵，填前 n 行、n 列
+float B[MAX_STATE][MAX_INPUT] = {0}; // 【输入】离散输入矩阵，填前 n 行、m 列
+
+// --------- LQR 权重配置 ---------
+// Q 管状态偏差，须对称半正定。R 管控制量大小，须对称正定。
+// 初值可用对角阵。各对角元素取对应量的可接受偏差的平方倒数。
+float Q[MAX_STATE][MAX_STATE] = {0}; // 【输入】状态偏差权重
+float R[MAX_INPUT][MAX_INPUT] = {0}; // 【输入】控制偏差权重，使用前配置正定矩阵
+
+// --------- 在线控制配置 ---------
+// 初始化成功后，每拍更新 x 的前 n 项，再调用 LQR_Control()，读取 u 的前 m 项。
+// x = 当前状态 - 工作点状态。u 为控制偏差，实际指令 = 工作点输入 + u。
+// 上下限用与 B 相同的输入单位，填执行器上下限减去工作点输入。
+// 各通道共用这对限值，最终指令按执行器范围限幅。
+float x[MAX_STATE];               // 【输入】本拍的状态偏差
+float u[MAX_INPUT];               // 【输出】限幅后的控制偏差
+float u_min = 0.0f;              // 【输入】控制偏差下限，按执行器范围配置
+float u_max = 0.0f;              // 【输入】控制偏差上限，默认限幅为零
+
+// --------- 求解结果 ---------
+// lqr_status == 1 时，P 和 K 可用。
+float P[MAX_STATE][MAX_STATE];    // 【输出】前 n 行、n 列为黎卡提方程解
+float K[MAX_INPUT][MAX_STATE];    // 【输出】前 m 行、n 列为反馈增益，用于 u = -K*x
+int lqr_status = 0;               // 【输出】1 可用，0 未收敛或闭环检查未通过，-1 参数或求解错误
+
+static int ready_n = 0;            // 计算 K 时的状态数
+static int ready_m = 0;            // 计算 K 时的输入数
+
+//=============================================================================
+// 内部矩阵运算
+//=============================================================================
+// 做 Cholesky 分解，结果存入 S 的下三角。
+static int Mat_Chol(double S[MAX_INPUT][MAX_INPUT])
+{
+    for (int i = 0; i < m; i++) {
+        for (int j = 0; j <= i; j++) {
+            double v = S[i][j];
+            for (int k = 0; k < j; k++) v -= S[i][k]*S[j][k];
+            if (i == j) {
+                if (!(v > 0.0)) return 0;
+                S[i][i] = sqrt(v);
+            } else {
+                S[i][j] = v / S[j][j];
+            }
+        }
+    }
+    return 1;
+}
+
+// 检查 Q 和 R，Q 允许部分状态的权重为零。
+static int LQR_Weights(void)
+{
+    double L[MAX_STATE][MAX_STATE] = {0};
+    double scale = 0.0;
+    for (int i = 0; i < n; i++) {
+        if (!(Q[i][i] >= 0.0f)) return 0;
+        if (Q[i][i] > scale) scale = Q[i][i];
+    }
+    double tol = 1e-12 * scale;
+    for (int i = 0; i < n; i++) {
+        for (int j = 0; j <= i; j++) {
+            if (Q[i][j] != Q[j][i]) return 0;
+            double v = Q[i][j];
+            for (int k = 0; k < j; k++) v -= L[i][k]*L[j][k];
+            if (i == j) {
+                if (v < -tol) return 0;
+                if (v > 0.0) L[i][i] = sqrt(v);
+            } else if (L[j][j] > 0.0) {
+                L[i][j] = v / L[j][j];
+            } else if (fabs(v) > tol) {
+                return 0;
+            }
+        }
+    }
+
+    double S[MAX_INPUT][MAX_INPUT];
+    for (int i = 0; i < m; i++) {
+        for (int j = 0; j < m; j++) {
+            if (R[i][j] != R[j][i]) return 0;
+            S[i][j] = R[i][j];
+        }
+    }
+    return Mat_Chol(S);
+}
+
+// 用当前 P 解方程 S*K = B^T*P*A，求增益 K。
+static int LQR_Gain(double p[MAX_STATE][MAX_STATE], double gain[MAX_INPUT][MAX_STATE])
+{
+    double PB[MAX_STATE][MAX_INPUT];
+    double S[MAX_INPUT][MAX_INPUT];
+
+    for (int i = 0; i < n; i++) {
+        for (int j = 0; j < m; j++) {
+            double v = 0.0;
+            for (int k = 0; k < n; k++) v += p[i][k]*B[k][j];
+            PB[i][j] = v;
+        }
+    }
+    for (int i = 0; i < m; i++) {
+        for (int j = 0; j <= i; j++) {
+            double v = R[i][j];
+            for (int k = 0; k < n; k++) v += B[k][i]*PB[k][j];
+            S[i][j] = v;
+        }
+    }
+    if (!Mat_Chol(S)) return 0;
+
+    // 用分解结果逐列求 K，先顺代，再回代。
+    for (int j = 0; j < n; j++) {
+        for (int i = 0; i < m; i++) {
+            double v = 0.0;
+            for (int k = 0; k < n; k++) v += PB[k][i]*A[k][j];
+            for (int k = 0; k < i; k++) v -= S[i][k]*gain[k][j];
+            gain[i][j] = v / S[i][i];
+        }
+        for (int i = m - 1; i >= 0; i--) {
+            double v = gain[i][j];
+            for (int k = i + 1; k < m; k++) v -= S[k][i]*gain[k][j];
+            gain[i][j] = v / S[i][i];
+        }
+    }
+    return 1;
+}
+
+// 反复平方 A-B*K，检查最大绝对行和能否小于 1。
+static int LQR_Stable(float gain[MAX_INPUT][MAX_STATE])
+{
+    double F[MAX_STATE][MAX_STATE], F2[MAX_STATE][MAX_STATE];
+    for (int i = 0; i < n; i++) {
+        for (int j = 0; j < n; j++) {
+            double v = A[i][j];
+            for (int k = 0; k < m; k++) v -= (double)B[i][k]*gain[k][j];
+            F[i][j] = v;
+        }
+    }
+    for (int step = 0; step < 32; step++) {
+        double norm = 0.0;
+        for (int i = 0; i < n; i++) {
+            double row = 0.0;
+            for (int j = 0; j < n; j++) row += fabs(F[i][j]);
+            if (!(row <= DBL_MAX)) return 0;
+            if (row > norm) norm = row;
+        }
+        if (norm < 1.0) return 1;
+
+        for (int i = 0; i < n; i++) {
+            for (int j = 0; j < n; j++) {
+                double v = 0.0;
+                for (int k = 0; k < n; k++) v += F[i][k]*F[k][j];
+                F2[i][j] = v;
+            }
+        }
+        for (int i = 0; i < n; i++) {
+            for (int j = 0; j < n; j++) F[i][j] = F2[i][j];
+        }
+    }
+    return 0;
+}
+
+//=============================================================================
+// 1. LQR 初始化求解器
+//=============================================================================
+void LQR_Init(void)
+{
+    lqr_status = 0;
+    for (int i = 0; i < MAX_INPUT; i++) u[i] = 0.0f;
+    if (n <= 0 || n > MAX_STATE || m <= 0 || m > MAX_INPUT || !LQR_Weights()) {
+        lqr_status = -1;
+        return;
+    }
+
+    // 用 double 计算增益，提高求解精度。
+    double p[MAX_STATE][MAX_STATE], next[MAX_STATE][MAX_STATE];
+    double gain[MAX_INPUT][MAX_STATE];
+    double F[MAX_STATE][MAX_STATE];
+
+    for (int i = 0; i < n; i++) {
+        for (int j = 0; j < n; j++) p[i][j] = Q[i][j];
+    }
+    const int max_iter = 5000;  // 最多迭代次数
+    const double tol = 1e-9;    // 每项的相对收敛容差
+
+    for (int iter = 0; iter < max_iter; iter++) {
+        if (!LQR_Gain(p, gain)) {
+            lqr_status = -1;
+            return;
+        }
+
+        // 计算闭环矩阵 F = A - B*K。
+        for (int i = 0; i < n; i++) {
+            for (int j = 0; j < n; j++) {
+                double v = A[i][j];
+                for (int k = 0; k < m; k++) v -= B[i][k]*gain[k][j];
+                F[i][j] = v;
+            }
+        }
+
+        // 逐列计算下一轮 P，少用两块临时矩阵。
+        for (int j = 0; j < n; j++) {
+            double PF[MAX_STATE], RK[MAX_INPUT];
+            for (int i = 0; i < n; i++) {
+                double v = 0.0;
+                for (int k = 0; k < n; k++) v += p[i][k]*F[k][j];
+                PF[i] = v;
+            }
+            for (int i = 0; i < m; i++) {
+                double v = 0.0;
+                for (int k = 0; k < m; k++) v += R[i][k]*gain[k][j];
+                RK[i] = v;
+            }
+            for (int i = 0; i <= j; i++) {
+                double v = Q[i][j];
+                for (int k = 0; k < n; k++) v += F[k][i]*PF[k];
+                for (int k = 0; k < m; k++) v += gain[k][i]*RK[k];
+                if (!(fabs(v) <= FLT_MAX)) return;
+                next[i][j] = next[j][i] = v;
+            }
+        }
+
+        // 按各状态的量级检查 P 是否收敛。
+        double scale[MAX_STATE];
+        for (int i = 0; i < n; i++) {
+            scale[i] = fmax(fabs(p[i][i]), fabs(next[i][i]));
+        }
+        int done = 1;
+        for (int i = 0; i < n && done; i++) {
+            for (int j = i; j < n; j++) {
+                double diff = next[i][j] - p[i][j];
+                if (diff*diff > tol*tol*scale[i]*scale[j]) {
+                    done = 0;
+                    break;
+                }
+            }
+        }
+
+        // 收敛且通过闭环检查后，保存 P 和 K。
+        if (done) {
+            float k_out[MAX_INPUT][MAX_STATE] = {0};
+            for (int i = 0; i < m; i++) {
+                for (int j = 0; j < n; j++) {
+                    if (!(fabs(gain[i][j]) <= FLT_MAX)) return;
+                    k_out[i][j] = (float)gain[i][j];
+                }
+            }
+            if (!LQR_Stable(k_out)) return;
+
+            for (int i = 0; i < MAX_STATE; i++) {
+                for (int j = 0; j < MAX_STATE; j++) {
+                    P[i][j] = (i < n && j < n) ? (float)p[i][j] : 0.0f;
+                }
+            }
+            for (int i = 0; i < MAX_INPUT; i++) {
+                for (int j = 0; j < MAX_STATE; j++) K[i][j] = k_out[i][j];
+            }
+            ready_n = n;
+            ready_m = m;
+            lqr_status = 1;
+            return;
+        }
+
+        for (int i = 0; i < n; i++) {
+            for (int j = 0; j < n; j++) p[i][j] = next[i][j];
+        }
+    }
+}
+
+//=============================================================================
+// 2. LQR 在线控制计算
+//=============================================================================
+void LQR_Control(void)
+{
+    // 先清零输出，配置异常时保持零。
+    for (int i = 0; i < MAX_INPUT; i++) u[i] = 0.0f;
+    if (lqr_status != 1 || n != ready_n || m != ready_m || !(u_min <= u_max)) return;
+
+    for (int i = 0; i < m; i++) {
+        float sum = 0.0f;
+        for (int j = 0; j < n; j++) sum += K[i][j]*x[j];
+        u[i] = -sum;
+        if (u[i] > u_max) u[i] = u_max;
+        else if (u[i] < u_min) u[i] = u_min;
+    }
+}

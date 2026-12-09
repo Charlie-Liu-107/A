@@ -1,0 +1,243 @@
+/************************************************************************************************************************/
+//         author: SHU-CR
+//         date:2026-12-4
+/************************************************************************************************************************/
+
+//=============================================================================
+// 力控算法参数调优指南
+//-----------------------------------------------------------------------------
+/*
+【滑移检测】
+mu_est 是估计静摩擦系数。触发预警用 warning_ratio，解除预警用 release_ratio。
+两个阈值之间沿用上一次的判断，避免在临界点反复切换。
+
+【阻抗控制】
+K_d_base 决定基础刚度，alpha 决定预警时保留多少刚度。D_d 决定速度阻尼。
+dx_in 和 dx_out 是标称 1 ms 内平衡点的进退位移，实际步长按 dt 换算。
+
+【导纳控制】
+M_a 是虚拟质量，zeta 是阻尼比。K_a_base 和 K_a_soft 分别是正常和预警时的刚度。
+虚拟弹簧越软，相同力误差产生的稳态位移修正越大。
+
+【使用方式】
+X 正向指向工件，法向压力取正。每周期先调用 Slip_Detect，再调用选用的控制函数。
+同一周期的法向力 f_n 通过函数参数传入。力指令或位置指令直接从函数返回值取得。
+示例取 dt = 0.001 s，质量、刚度和接触阈值取正值，0 < alpha <= 1。
+开始独立试验时，将 had_contact、slip_risk、K_d_prev、x_r 和 v_r 清零。
+*/
+//=============================================================================
+#include <math.h>
+
+// --------- 公用变量区（阻抗和导纳都会读取） ---------
+#ifndef dt
+extern float dt;                 // 控制周期（s），由调用方提供
+#endif
+float f_n_ref   = 10.0f;         // 目标法向力（N）
+float f_n_floor = 0.5f;          // 接触判定阈值（N），滑移检测也使用
+char slip_risk   = 0;            // 滑移检测更新，1 表示预警
+char had_contact = 0;            // 滑移检测更新，1 表示本轮试验已发生过接触
+
+// --------- 滑移检测专用变量区 ---------
+float mu_est        = 0.4f;      // 估计静摩擦系数
+float warning_ratio = 0.6f;      // 达到估计摩擦极限的 60% 时预警
+float release_ratio = 0.5f;      // 降至估计摩擦极限的 50% 时解除预警
+
+//=============================================================================
+// 1. 触觉滑移检测函数
+// 输入法向力 f_n（N）和切向力大小 f_t_norm（N），更新共用的接触和预警标志。
+//=============================================================================
+void Slip_Detect(float f_n, float f_t_norm)
+{
+    // 1. 压力太小时跳过比值计算，避免切向噪声造成误报。
+    if (f_n <= 0.0f || f_n <= f_n_floor) 
+    {
+        slip_risk = 0;
+        return;
+    }
+
+    // 2. 计算切向力与法向力之比 r = |Ft| / Fn。两个阈值之间沿用上次的预警状态。
+    had_contact = 1;
+    const float slip_r = fabsf(f_t_norm) / f_n;
+    if (slip_r >= warning_ratio * mu_est) 
+    {
+        slip_risk = 1;
+    } 
+    else if (slip_r <= release_ratio * mu_est) 
+    {
+        slip_risk = 0;
+    }
+}
+
+// --------- 阻抗控制专用变量区 ---------
+// 调节参数
+float K_d_base     = 300.0f;     // 基础刚度（N/m）
+float K_d_max      = 1000.0f;    // 刚度上限（N/m）
+float alpha        = 0.5f;       // 预警时保留的刚度比例
+float D_d          = 10.0f;      // 速度阻尼（N·s/m）
+float dx_in        = 0.000020f;  // 标称 1 ms 向内移动 0.02 mm
+float dx_out       = 0.000040f;  // 标称 1 ms 向外移动 0.04 mm
+float travel_limit = 0.050f;     // 平衡点相对起点的最大偏移（m）
+float force_limit  = 12.0f;      // 力限值（N），应大于目标法向力
+
+// 跨周期状态
+static float x_start = 0.0f;     // 本轮阻抗控制的起点（m）
+float x_d      = 0.0f;           // 当前平衡点（m）
+float K_d_prev = 0.0f;           // 上一周期的阻抗刚度，0 表示尚未开始
+
+//=============================================================================
+// 2. 阻抗控制函数
+// 输入法向力 f_n（N）、实测位置 x_meas（m）和速度 v_meas（m/s），返回期望力（N）。
+//=============================================================================
+float Impedance_Control_X(float f_n, float x_meas, float v_meas)
+{
+    float K_d = fminf(K_d_base, K_d_max);
+    // 1. 首次调用从实测位置起步。接触丢失时卸去弹簧力，暂停向内靠近。
+    if (!K_d_prev) 
+    {
+        x_start = x_meas;
+        x_d = x_meas;
+        K_d_prev = K_d;
+        return 0.0f;
+    }
+    if (had_contact && f_n <= f_n_floor) 
+    {
+        x_d = fmaxf(x_start - travel_limit, fminf(x_start + travel_limit, x_meas));//对x_meas左右限幅
+        return 0.0f;
+    }
+
+    // 2. 压力过大时先回退并保持上一周期的刚度，滑移预警不能覆盖回退。
+    const float step_scale = dt / 0.001f;   // 将标称 1 ms 的步长换算到本周期
+    if (f_n > 1.1f * f_n_ref || f_n >= force_limit) 
+    {
+        K_d = K_d_prev;
+        x_d -= dx_out * step_scale;
+    } 
+    else 
+    {
+        if (slip_risk) 
+        {
+            K_d *= alpha;
+        }
+        if (K_d != K_d_prev) 
+        {
+            // 按新旧刚度之比调整位置误差，使切换时的弹簧力连续。
+            x_d = x_meas + (x_d - x_meas) * (K_d_prev / K_d);
+        }
+        if (slip_risk || f_n < 0.9f * f_n_ref) 
+        {
+            x_d += dx_in * step_scale;      // 有预警或压力不足时，平衡点向内移
+        }
+    }
+    K_d_prev = K_d;
+
+    // 3. 限制行程，再按 F = K(x_d - x) - Dv 求力。实测力触限时取消向内推力。
+    x_d = fmaxf(x_start - travel_limit, fminf(x_start + travel_limit, x_d));//对x_d左右限幅
+    float F_cmd = K_d * (x_d - x_meas) - D_d * v_meas;
+    if (f_n >= force_limit && F_cmd > 0.0f)
+    {
+        F_cmd = 0.0f;  // 压力已到上限，取消向内推的指令
+    }
+    return fmaxf(-force_limit, fminf(force_limit, F_cmd));//对F_cmd左右限幅
+}
+
+// --------- 导纳控制专用变量区 ---------
+// 调节参数
+float M_a      = 0.2f;           // 虚拟质量（kg）
+float zeta     = 0.9f;           // 阻尼比，1 表示临界阻尼
+float K_a_base = 300.0f;         // 正常时的虚拟刚度（N/m）
+float K_a_soft = 100.0f;         // 预警时的虚拟刚度（N/m）
+
+// 跨周期状态
+float x_r = 0.0f;                // 虚拟位移修正量（m）
+float v_r = 0.0f;                // 虚拟速度（m/s）
+
+//=============================================================================
+// 3. 导纳控制函数
+// 输入法向力 f_n（N）和名义位置 x_nom（m），返回叠加修正量后的最终位置（m）。
+//=============================================================================
+float Admittance_Control_X(float f_n, float x_nom)
+{
+    if (had_contact && f_n <= f_n_floor) 
+    {
+        v_r = 0.0f;                          // 接触丢失，保持已有的位置修正量
+    } 
+    else 
+    {
+        // 1. 选择本周期的虚拟刚度，按 D = 2ζ√(KM) 求阻尼。
+        const float K_a = slip_risk ? K_a_soft : K_a_base;
+        const float D_a = 2.0f * zeta * sqrtf(K_a * M_a);
+
+        // 2. 力误差为 f_n_ref - f_n。由 M·a + D·v + K·x = 力误差求加速度。
+        const float a_r = ((f_n_ref - f_n) - D_a * v_r - K_a * x_r) / M_a;
+        v_r += a_r * dt;                     // 先积分得速度
+        x_r += v_r * dt;                     // 再用新速度积分得位移
+    }
+    return x_nom + x_r;                      // 名义位置加修正量就是最终位置
+}
+
+// --------- 力位混合专用变量区 ---------
+float S_normal   = 0.0f;        // X 轴的位置权重，小于 0.5 输出力，否则输出位置
+float K_pos_high = 5000.0f;     // 位置 PD 刚度（N/m）
+float D_pos_high = 100.0f;      // 位置 PD 阻尼（N·s/m）
+float max_offset = 0.010f;      // 混合位置输出中，导纳修正量 x_r 的幅值上限（m）
+
+//=============================================================================
+// 4. 单轴力位混合函数
+// 输入法向力 f_n（N）、实测位置 x_meas（m）、实测速度 v_meas（m/s）、
+// 名义位置 x_nom（m）。S_normal < 0.5 返回力（N），否则返回位置（m）。
+//=============================================================================
+float Hybrid_Control_Unified(float f_n, float x_meas, float v_meas, float x_nom)
+{
+    // 1. 将位置权重限制在 0～1，剩余权重分配给力反馈。
+    float pos_weight = S_normal;
+    if (pos_weight < 0.0f)
+    {
+        pos_weight = 0.0f;
+    }
+    else if (pos_weight > 1.0f)
+    {
+        pos_weight = 1.0f;
+    }
+    const float force_weight = 1.0f - pos_weight;
+
+    // 2. 位置权重小于 0.5，输出加权后的力。
+    if (pos_weight < 0.5f)
+    {
+        float F_cmd = force_weight * Impedance_Control_X(f_n, x_meas, v_meas);
+        if (pos_weight > 0.0f)
+        {
+            // 位置 PD 以 x_nom 为目标，阻尼项使用实测速度。
+            const float F_pos = K_pos_high * (x_nom - x_meas) - D_pos_high * v_meas;
+            F_cmd += pos_weight * F_pos;
+        }
+
+        // 在合成之后限幅，实测压力达到上限时取消向内推的力。
+        if (f_n >= force_limit && F_cmd > 0.0f)
+        {
+            return 0.0f;
+        }
+        F_cmd = fminf(F_cmd, force_limit);      // 限制向内推力
+        return fmaxf(F_cmd, -force_limit);      // 限制向外回退力
+    }
+
+    // 3. 位置权重达到 0.5，输出位置。权重为 1 时直接返回名义位置。
+    if (force_weight == 0.0f)
+    {
+        return x_nom;
+    }
+
+    // 复用导纳函数，只更新一次位移 x_r 和速度 v_r，再对修正量做限幅。
+    Admittance_Control_X(f_n, x_nom);
+    if (x_r >= max_offset)
+    {
+        x_r = max_offset;
+        v_r = fminf(v_r, 0.0f);    // 到正向边界时清除继续向正方向的速度
+    }
+    else if (x_r <= -max_offset)
+    {
+        x_r = -max_offset;
+        v_r = fmaxf(v_r, 0.0f);    // 到负向边界时清除继续向负方向的速度
+    }
+
+    return x_nom + force_weight * x_r;
+}

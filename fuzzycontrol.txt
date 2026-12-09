@@ -1,0 +1,89 @@
+/*************************************************FUZZY_CONTROL*****************************************************************/
+/*根据误差和误差变化率计算模糊比例增益 Kp*/
+
+
+//注：EFF 和 DFF 各有 7 个严格递增的特征点，UFF 有 7 个输出值，与 rule[][] 的索引对应。
+//E、EC 和表内参数使用有限值。EC 若取每拍误差差值，DFF 按差值的单位整定。
+//若 EC 使用误差差值除以 dt，DFF 按变化率的单位整定。
+
+/*******平衡角度环模糊控制参数***/
+float LR_EFF[7] = {-6.0f,-3.0f,-1.0f,0.0f,1.0f,3.0f,6.0f};//误差 E 的特征点
+float LR_DFF[7] = {-3.0f,-1.5f,-0.5f,0.0f,0.5f,1.5f,3.0f};//误差变化率 EC 的特征点
+
+float LR_UFF_kp[7] = {-8.8f,-9.55f,-11.48f,-13.61f,-16.775f,-18.12f,-20.12f};//输出比例增益 Kp
+
+static int Fuzzy_Membership(float Value, const float *FF, float MF[2]);
+
+
+float Fuzzy_P(float E, float EC, float *EFF, float *DFF, float *UFF)
+{
+    static const unsigned char rule[7][7] =
+    {
+        { 6, 5, 4, 3, 2, 1, 0},
+        { 5, 4, 3, 2, 1, 0, 1},
+        { 4, 3, 2, 1, 0, 1, 2},
+        { 3, 2, 1, 0, 1, 2, 3},
+        { 2, 1, 0, 1, 2, 3, 4},
+        { 1, 0, 1, 2, 3, 4, 5},
+        { 0, 1, 2, 3, 4, 5, 6},
+    };
+
+    /* 计算 E 和 EC 的隶属度，Pn 和 Dn 是相邻两个特征点中的左侧下标 */
+    float PF[2], DF[2];
+    int Pn = Fuzzy_Membership(E, EFF, PF);
+    int Dn = Fuzzy_Membership(EC, DFF, DF);
+
+    /* 查询四条规则。两输入的隶属度取小作为激活度，同一输出索引取最大的激活度。 */
+    float finalUF[7] = {0.0f};
+    for (int i = 0; i < 2; i++)
+    {
+        for (int j = 0; j < 2; j++)
+        {
+            int Un = rule[Pn + i][Dn + j];
+            float UF = (PF[i] < DF[j]) ? PF[i] : DF[j];
+            if (UF > finalUF[Un])
+            {
+                finalUF[Un] = UF;
+            }
+        }
+    }
+
+    /* 按输出特征值的激活度做加权平均，得到本周期的 Kp。 */
+    float temp1 = 0.0f, temp2 = 0.0f;
+    for (int i = 0; i < 7; i++)
+    {
+        if (finalUF[i] > 0.0f)
+        {
+            temp1 += finalUF[i] * UFF[i];
+            temp2 += finalUF[i];
+        }
+    }
+
+    return temp1 / temp2;
+}
+
+
+/* 计算一组特征点的隶属度，返回所在区间的左侧下标 0～5。 */
+static int Fuzzy_Membership(float Value, const float *FF, float MF[2])
+{
+    int n = 0;
+    if (Value <= FF[0])
+    {
+        MF[0] = 1.0f;   // 左端饱和，全部权重给第 0 个特征点
+    }
+    else if (Value < FF[6])
+    {
+        while (n < 5 && Value > FF[n + 1])
+        {
+            n++;
+        }
+        MF[0] = (FF[n + 1] - Value) / (FF[n + 1] - FF[n]);
+    }
+    else
+    {
+        n = 5;
+        MF[0] = 0.0f;   // 右端饱和，全部权重给第 6 个特征点
+    }
+    MF[1] = 1.0f - MF[0];
+    return n;
+}

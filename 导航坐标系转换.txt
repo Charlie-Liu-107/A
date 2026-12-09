@@ -1,0 +1,41 @@
+#define EARTH_RADIUS       6378137.0        // Web墨卡托使用的球体半径(米)
+#define MAX_MERCATOR_LAT   85.051129 // 可投影的最大纬度
+#define M_PI 3.1415926
+#define DEG2RAD           (M_PI / 180.0)
+#define RAD2DEG           (180.0 / M_PI)
+
+/**
+ * 将WGS84经纬度（度）转换为Web墨卡托平面坐标（米）。
+ * @param lat  纬度，单位：度，范围[-MAX_MERCATOR_LAT, MAX_MERCATOR_LAT]，超出会被截断
+ * @param lon  经度，单位：度
+ * @param x    输出：平面X坐标（米）
+ * @param y    输出：平面Y坐标（米）
+ */
+void latlon_to_mercator(double lat, double lon, double *x, double *y)
+{
+    // 限制纬度到有效投影范围，避免无穷大
+    if (lat > MAX_MERCATOR_LAT) lat = MAX_MERCATOR_LAT;
+    if (lat < -MAX_MERCATOR_LAT) lat = -MAX_MERCATOR_LAT;
+
+    double phi = lat * DEG2RAD;
+    double lambda = lon * DEG2RAD;
+
+    *x = EARTH_RADIUS * lambda;
+    *y = EARTH_RADIUS * log(tan(M_PI / 4.0 + phi / 2.0));
+}
+
+/**
+ * 将Web墨卡托平面坐标（米）转换回WGS84经纬度（度）。
+ * @param x    平面X坐标（米）
+ * @param y    平面Y坐标（米）
+ * @param lat  输出：纬度（度）
+ * @param lon  输出：经度（度）
+ */
+void mercator_to_latlon(double x, double y, double *lat, double *lon)
+{
+    double lambda = x / EARTH_RADIUS;
+    double phi = M_PI / 2.0 - 2.0 * atan(exp(-y / EARTH_RADIUS));
+
+    *lat = phi * RAD2DEG;
+    *lon = lambda * RAD2DEG;
+}
